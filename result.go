@@ -32,6 +32,7 @@ type RenderMetadata struct {
 	Links         []RenderLink       `json:"links,omitempty"`
 	Assets        []RenderAsset      `json:"assets,omitempty"`
 	Diagnostics   []RenderDiagnostic `json:"diagnostics,omitempty"`
+	Features      []string           `json:"features,omitempty"`
 }
 
 // MarshalJSON keeps RenderMetadata's schema independent from FrontMatter's
@@ -53,6 +54,7 @@ func (m RenderMetadata) MarshalJSON() ([]byte, error) {
 		Links         []RenderLink       `json:"links,omitempty"`
 		Assets        []RenderAsset      `json:"assets,omitempty"`
 		Diagnostics   []RenderDiagnostic `json:"diagnostics,omitempty"`
+		Features      []string           `json:"features,omitempty"`
 	}
 	return json.Marshal(metadataJSON{
 		SchemaVersion: m.SchemaVersion,
@@ -69,6 +71,7 @@ func (m RenderMetadata) MarshalJSON() ([]byte, error) {
 		Links:        m.Links,
 		Assets:       m.Assets,
 		Diagnostics:  m.Diagnostics,
+		Features:     m.Features,
 	})
 }
 
@@ -178,6 +181,7 @@ type metadataCollector struct {
 	diagnostics    []RenderDiagnostic
 	dependencySeen map[string]bool
 	sourcePath     string
+	chartExpanded  bool
 }
 
 func newMetadataCollector(root string, fs FileSystem, resolveSymlink bool) *metadataCollector {
@@ -211,7 +215,8 @@ func (c *metadataCollector) addDependency(kind DependencyKind, path string) {
 }
 
 func (c *metadataCollector) collectReferences(baseDir, markdown string) {
-	source := []byte(markdown)
+	protected, _ := protectFencedDisplayMath(markdown)
+	source := []byte(protected)
 	document := newMarkdown(false).Parser().Parse(text.NewReader(source))
 	mathRanges := mathSourceRanges(source, document)
 	type referenceOccurrence struct {
@@ -298,6 +303,13 @@ func mathSourceRanges(source []byte, document ast.Node) []sourceRange {
 			inlineSource[i] = ' '
 		}
 	}
+	for _, match := range standardDisplayMathMatches(string(normalized.value)) {
+		ranges = append(ranges, normalized.sourceRange(match))
+		for i := match[0]; i < match[1]; i++ {
+			inlineSource[i] = ' '
+		}
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
 	for _, match := range katexInlineRe.FindAllIndex(inlineSource, -1) {
 		sourceMatch := normalized.sourceRange(match)
 		if !sourceOffsetInRanges(sourceMatch.start, ranges) {

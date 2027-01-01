@@ -11,6 +11,63 @@ import (
 	"testing"
 )
 
+func TestRenderResultFeatures(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "data.csv"), chartCSVFixture)
+	chart := `@chart(type="line" path="data.csv" x="attendance" y="profit")`
+	for _, test := range []struct {
+		name, source string
+		want         []string
+	}{
+		{"none", "Plain text\n\n```text\n" + chart + "\n```", nil},
+		{"manual chart markup", `<figure class="karte-chart" data-chart-type="line"></figure>`, nil},
+		{"math", "$$x$$", []string{"katex"}},
+		{"diagram", mermaidDiagram, []string{"mermaid"}},
+		{"chart", chart, []string{"chart"}},
+		{"sorted and unique", strings.Join([]string{mermaidDiagram, "$x$ $$y$$", chart, mermaidDiagram, chart}, "\n\n"), []string{"chart", "katex", "mermaid"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := RenderStringResult(root, test.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(result.Metadata.Features, test.want) {
+				t.Fatalf("features = %v, want %v", result.Metadata.Features, test.want)
+			}
+			encoded, err := json.Marshal(result.Metadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatal(err)
+			}
+			features, exists := fields["features"]
+			if test.want == nil {
+				if exists {
+					t.Fatalf("empty features should be omitted: %s", features)
+				}
+				return
+			}
+			var decoded []string
+			if err := json.Unmarshal(features, &decoded); err != nil || !reflect.DeepEqual(decoded, test.want) {
+				t.Fatalf("features JSON = %s, want %v (%v)", features, test.want, err)
+			}
+		})
+	}
+}
+
+func TestRenderResultExcludesReferencesInStandardDisplayMath(t *testing.T) {
+	source := "Before $$[inline](ignored.md)$$ after.\n\n$$![single](ignored.png)$$\n\n$$\n[block](ignored.md)\n$$\n\n[kept](#kept)"
+	result, err := RenderStringResult(t.TempDir(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Metadata.Assets) != 0 || !reflect.DeepEqual(result.Metadata.Links, []RenderLink{{Kind: LinkFragment, Target: "#kept"}}) {
+		t.Fatalf("assets = %#v, links = %#v", result.Metadata.Assets, result.Metadata.Links)
+	}
+}
+
 func TestRenderResultMetadataContract(t *testing.T) {
 	root := filepath.Join("testdata", "render-result-metadata")
 	result, err := RenderMarkdownResult(root, "document.md")

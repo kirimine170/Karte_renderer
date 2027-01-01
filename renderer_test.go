@@ -75,6 +75,54 @@ func TestInlineAndBlockKatexSyntax(t *testing.T) {
 	assertContains(t, html, `<div class="katex-display" data-katex="y=x^2">y=x^2</div>`)
 }
 
+func TestDisplayMathDelimiters(t *testing.T) {
+	source := "Inline $x+1$ and display $$y^2$$ in a sentence.\n\n" +
+		`$$\text{a\_b and \$7}$$` + "\n\n" +
+		"$$\r\n\\begin{aligned}\r\na &= b \\\\\r\nc &= d\r\n\\end{aligned}\r\n$$\r\n\r\n" +
+		"$$$z^2$$$\n\n$$$\nw^2\n$$$"
+	rendered, _, err := RenderString(t.TempDir(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`<span class="katex" data-katex="x+1">x+1</span>`,
+		`<span class="katex-display" data-katex="y^2">y^2</span>`,
+		`<div class="katex-display" data-katex="\text{a\_b and \$7}">`,
+		"<div class=\"katex-display\" data-katex=\"\\begin{aligned}\r\na &amp;= b \\\\\r\nc &amp;= d\r\n\\end{aligned}\">",
+		`<div class="katex-display" data-katex="z^2">z^2</div>`,
+		`<div class="katex-display" data-katex="w^2">w^2</div>`,
+	} {
+		assertContains(t, rendered, want)
+	}
+}
+
+func TestStandardDisplayMathRespectsMarkdownContainers(t *testing.T) {
+	for _, test := range []struct {
+		name, source string
+	}{
+		{"backticks", "```text\n$x$\n$$y$$\n$$\nx\n$$\n```"},
+		{"tildes", "~~~text\n$x$\n$$y$$\n$$\nx\n$$\n~~~"},
+		{"list code", "- ```text\n  $$\n  x\n  $$\n  ```"},
+		{"blockquote code", "> ```text\n> $$\n> x\n> $$\n> ```"},
+		{"inline code", "Use `$x$ $$y$$ $$$z$$$` as text."},
+		{"multiline code span", "Use `code\n$$\nx\n$$\ncode` as text."},
+		{"HTML comment", "<!-- $x$ $$y$$\n$$\nz\n$$\n-->"},
+		{"open comment", "<!--\n$$y$$\n$$\nx\n$$"},
+		{"mismatched delimiters", "$$\nx\n$$$"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rendered, _, err := RenderString(t.TempDir(), test.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(rendered, "data-katex=") {
+				t.Fatalf("unexpected math in protected Markdown: %s", rendered)
+			}
+			assertContains(t, rendered, "$$")
+		})
+	}
+}
+
 func TestMultilineKatexBlockIsProtectedBeforeMarkdownRendering(t *testing.T) {
 	source := `Before
 

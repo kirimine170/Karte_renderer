@@ -58,6 +58,30 @@ func TestHTMLPreflightDetectsMissingAssetsAndRawTeX(t *testing.T) {
 	}
 }
 
+func TestHTMLPreflightAcceptsEmbeddedMermaid(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "diagram.html")
+	source := "```mermaid\nflowchart LR\nA[\"$$ \\begin{sample} <img src='diagram-only.png'>\"]\n```"
+	rendered, _, err := RenderString(root, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, rendered)
+	if assets := checkHTMLAssets(path); !assets.Passed {
+		t.Fatalf("embedded script or diagram source counted as an asset: %+v", assets)
+	}
+	if raw := checkHTMLRawTeX(path); !raw.Passed {
+		t.Fatalf("diagram source counted as raw TeX: %+v", raw)
+	}
+	writeFile(t, path, strings.Replace(rendered, "</body>", `<img src="missing.png"><p>\begin{visible}</p></body>`, 1))
+	if assets := checkHTMLAssets(path); assets.Passed || !strings.Contains(assets.Detail, "missing.png") {
+		t.Fatalf("visible missing asset was overlooked: %+v", assets)
+	}
+	if raw := checkHTMLRawTeX(path); raw.Passed || !strings.Contains(raw.Detail, `\begin{`) {
+		t.Fatalf("visible raw TeX was overlooked: %+v", raw)
+	}
+}
+
 func TestHTMLAssetPreflightWithoutBaseHandlesUnicodeAndSpaces(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "日本語 #1 100%")
 	if err := os.MkdirAll(root, 0o755); err != nil {

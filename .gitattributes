@@ -1,2 +1,5 @@
 # These embedded assets are shared and hashed across operating systems．
 instagram/web/** text eol=lf
+
+# Preserve the upstream bundle, including whitespace in its template literals.
+assets/mermaid/mermaid.min.js -text -whitespace

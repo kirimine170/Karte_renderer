@@ -16,6 +16,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 	gmhtml "github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/text"
 	"gopkg.in/yaml.v3"
 )
 
@@ -68,6 +69,7 @@ const fallbackLayout = `<!doctype html>
 <title>{{TITLE}}</title>
 {{CSS}}
 {{KATEX}}
+{{MERMAID}}
 </head>
 <body>{{CONTENT}}</body>
 </html>`
@@ -76,11 +78,12 @@ var defaultRenderer = NewRenderer(OSFileSystem{})
 var fmRe = regexp.MustCompile(`(?s)\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\z)`)
 var importRe = regexp.MustCompile(`(?m)^@import\(([^)]*)\)[ \t]*\r?$`)
 var rawHTMLCodeOpenRe = regexp.MustCompile(`(?i)<(pre|code)(?:\s[^>]*)?>`)
-var katexDisplayRe = regexp.MustCompile(`(?s)\$\$\$(.+?)\$\$\$`)
-var katexInlineRe = regexp.MustCompile(`\$([^$\n]+?)\$`)
+var katexDisplayRe = regexp.MustCompile(`\$\$\$([^\x00]+?)\$\$\$`)
+var katexInlineRe = regexp.MustCompile(`\$([^$\n\x00]+?)\$`)
 var katexProtectedCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
-var katexProtectedPreRe = regexp.MustCompile(`(?s)<pre[^>]*>.*?</pre>`)
-var katexProtectedCodeRe = regexp.MustCompile(`(?s)<code[^>]*>.*?</code>`)
+var katexProtectedPreRe = regexp.MustCompile(`(?is)<pre\b[^>]*>.*?</pre\s*>`)
+var katexProtectedCodeRe = regexp.MustCompile(`(?is)<code\b[^>]*>.*?</code\s*>`)
+var katexProtectedHTMLRe = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)|` + katexProtectedPreRe.String() + `|` + katexProtectedCodeRe.String())
 
 // RenderMarkdown renders a Markdown file below root, returning HTML and front matter.
 func RenderMarkdown(root string, path string) (string, FrontMatter, error) {
@@ -217,18 +220,33 @@ func (r *Renderer) renderResult(root, baseDir, markdown string, hardwrap bool, c
 	if collector != nil && layoutPath != "" {
 		collector.addDependency(DependencyLayout, layoutPath)
 	}
-	runtime := katexRuntimeFor(content)
-	hasKaTeXPlaceholder := strings.Contains(layout, "{{KATEX}}")
-	out := strings.ReplaceAll(layout, "{{TITLE}}", html.EscapeString(fm.Title))
-	out = strings.ReplaceAll(out, "{{CSS}}", documentStyle(css))
-	out = strings.ReplaceAll(out, "{{KATEX}}", runtime)
-	out = strings.ReplaceAll(out, "{{CONTENT}}", content)
-	if runtime != "" && !hasKaTeXPlaceholder {
-		out = injectKaTeXRuntime(out, runtime)
-	}
+	katexRuntime := katexRuntimeFor(content)
+	mermaidRuntime := mermaidRuntimeFor(content)
+	out := strings.NewReplacer(
+		"{{TITLE}}", html.EscapeString(fm.Title),
+		"{{CSS}}", documentStyle(css),
+		"{{KATEX}}", katexRuntime,
+		"{{MERMAID}}", mermaidRuntime,
+		"{{CONTENT}}", content,
+	).Replace(layout)
 	if !fm.Marp {
 		out = injectPaginationStyle(out)
 		out = injectFigureStyle(out)
+	}
+	if collector != nil && collector.chartExpanded {
+		result.Metadata.Features = append(result.Metadata.Features, "chart")
+	}
+	if katexRuntime != "" {
+		result.Metadata.Features = append(result.Metadata.Features, "katex")
+		if !strings.Contains(layout, "{{KATEX}}") {
+			out = injectBeforeClosingTag(out, "head", katexRuntime)
+		}
+	}
+	if mermaidRuntime != "" {
+		result.Metadata.Features = append(result.Metadata.Features, "mermaid")
+		if !strings.Contains(layout, "{{MERMAID}}") {
+			out = injectBeforeClosingTag(out, "head", mermaidRuntime)
+		}
 	}
 	result.HTML = out
 	if collector != nil {
@@ -311,11 +329,14 @@ func frontMatterStringList(value interface{}) ([]string, error) {
 func markdownHTML(s string, hardwrap bool) (string, error) {
 	protected, mathBlocks := protectFencedDisplayMath(s)
 	md := newMarkdown(hardwrap)
+	source := []byte(protected)
+	document := md.Parser().Parse(text.NewReader(source))
+	mermaidBlocks := protectMermaidFences(document, source)
 	var out bytes.Buffer
-	if err := md.Convert([]byte(protected), &out); err != nil {
+	if err := md.Renderer().Render(&out, source, document); err != nil {
 		return "", fmt.Errorf("render markdown: %w", err)
 	}
-	return processKaTeX(restoreFencedDisplayMath(out.String(), mathBlocks)), nil
+	return mermaidBlocks.Replace(restoreFencedDisplayMath(processKaTeX(out.String()), mathBlocks)), nil
 }
 
 func newMarkdown(hardwrap bool) goldmark.Markdown {
@@ -338,12 +359,24 @@ type fencedDisplayMath struct {
 	expression  string
 }
 
-// protectFencedDisplayMath removes Karte's multiline $$$ blocks before
+// protectFencedDisplayMath removes display math blocks before
 // Goldmark can interpret TeX control characters as Markdown. The placeholders
 // are HTML comments so they survive the Markdown pass without introducing an
 // invalid paragraph around the restored block element.
 func protectFencedDisplayMath(source string) (string, []fencedDisplayMath) {
+	if !strings.Contains(source, "$$") {
+		return source, nil
+	}
 	lines := strings.SplitAfter(source, "\n")
+	masked := []byte(source)
+	document := newMarkdown(false).Parser().Parse(text.NewReader(masked))
+	maskSourceRanges(masked, codeSourceRanges(document))
+	for _, match := range katexProtectedHTMLRe.FindAllIndex(masked, -1) {
+		if !sourcePositionEscaped(masked, match[0]) {
+			maskSourceRanges(masked, []sourceRange{{start: match[0], end: match[1]}})
+		}
+	}
+	maskedLines := strings.SplitAfter(string(masked), "\n")
 	prefix := "KARTE_MATH_BLOCK"
 	for strings.Contains(source, prefix) {
 		prefix += "_"
@@ -351,37 +384,9 @@ func protectFencedDisplayMath(source string) (string, []fencedDisplayMath) {
 
 	var out strings.Builder
 	blocks := make([]fencedDisplayMath, 0)
-	codeFence := byte(0)
-	codeFenceLength := 0
 	rawHTMLCodeContainer := ""
-	htmlComment := false
 	for i := 0; i < len(lines); {
 		line := lineWithoutEnding(lines[i])
-		if htmlComment {
-			out.WriteString(lines[i])
-			if strings.Contains(line, "-->") {
-				htmlComment = false
-			}
-			i++
-			continue
-		}
-		if commentStart := strings.Index(line, "<!--"); commentStart >= 0 {
-			out.WriteString(lines[i])
-			if !strings.Contains(line[commentStart+4:], "-->") {
-				htmlComment = true
-			}
-			i++
-			continue
-		}
-		if codeFence != 0 {
-			out.WriteString(lines[i])
-			if isClosingMarkdownFence(line, codeFence, codeFenceLength) {
-				codeFence = 0
-				codeFenceLength = 0
-			}
-			i++
-			continue
-		}
 		if rawHTMLCodeContainer != "" {
 			out.WriteString(lines[i])
 			if closesRawHTMLCodeContainer(line, rawHTMLCodeContainer) {
@@ -390,54 +395,62 @@ func protectFencedDisplayMath(source string) (string, []fencedDisplayMath) {
 			i++
 			continue
 		}
-		if marker, length, ok := openingMarkdownFenceAt(lines, i); ok {
-			codeFence = marker
-			codeFenceLength = length
-			out.WriteString(lines[i])
-			i++
-			continue
-		}
-		if container := openingRawHTMLCodeContainer(line); container != "" {
+		if container := openingRawHTMLCodeContainer(lineWithoutEnding(maskedLines[i])); container != "" {
 			rawHTMLCodeContainer = container
 			out.WriteString(lines[i])
 			i++
 			continue
 		}
-		containerPrefix, quoteDepth, ok := displayMathFenceAt(lines, i)
-		if !ok {
+		if !strings.Contains(maskedLines[i], "$$") {
+			out.WriteString(lines[i])
+			i++
+			continue
+		}
+		containerPrefix, content, quoteDepth := displayMathLineAt(lines, i)
+
+		closing := i
+		var expression string
+		if content == "$$" || content == "$$$" {
+			closing = -1
+			for j := i + 1; j < len(lines); j++ {
+				if !strings.Contains(maskedLines[j], content) {
+					continue
+				}
+				_, candidate, depth := displayMathLineAt(lines, j)
+				if candidate == content && depth == quoteDepth {
+					closing = j
+					break
+				}
+			}
+			if closing >= 0 {
+				var body strings.Builder
+				for j := i + 1; j < closing; j++ {
+					line := lineWithoutEnding(lines[j])
+					_, unquoted, depth := splitBlockquoteContainer(line)
+					if depth >= quoteDepth {
+						line = unquoted
+					}
+					body.WriteString(line)
+					body.WriteString(lineEnding(lines[j]))
+				}
+				expression = body.String()
+			}
+		} else if lines[i] == maskedLines[i] {
+			match := standardDisplayMathRe.FindStringIndex(content)
+			if match != nil && match[1] == len(content) {
+				expression = content[2 : len(content)-2]
+			}
+		}
+		if closing < 0 || i == closing && expression == "" {
 			out.WriteString(lines[i])
 			i++
 			continue
 		}
 
-		closing := -1
-		for j := i + 1; j < len(lines); j++ {
-			_, closingQuoteDepth, isFence := displayMathFenceAt(lines, j)
-			if isFence && closingQuoteDepth == quoteDepth {
-				closing = j
-				break
-			}
-		}
-		if closing < 0 {
-			out.WriteString(lines[i])
-			i++
-			continue
-		}
-
-		var expression strings.Builder
-		for j := i + 1; j < closing; j++ {
-			content := lineWithoutEnding(lines[j])
-			_, unquoted, depth := splitBlockquoteContainer(content)
-			if depth >= quoteDepth {
-				content = unquoted
-			}
-			expression.WriteString(content)
-			expression.WriteString(lineEnding(lines[j]))
-		}
 		placeholder := fmt.Sprintf("<!--%s_%d-->", prefix, len(blocks))
 		blocks = append(blocks, fencedDisplayMath{
 			placeholder: placeholder,
-			expression:  strings.TrimSpace(expression.String()),
+			expression:  strings.TrimSpace(expression),
 		})
 		out.WriteString(containerPrefix)
 		out.WriteString(placeholder)
@@ -510,56 +523,14 @@ func markdownFencePrefix(line string) string {
 	return line[spaces:]
 }
 
-func openingMarkdownFenceAt(lines []string, index int) (byte, int, bool) {
-	line := lineWithoutEnding(lines[index])
-	_, line, quoteDepth := splitBlockquoteContainer(line)
-	indent := markdownIndentColumns(line)
-	if indent > 3 && !isListContainerIndent(lines, index, indent, quoteDepth) {
-		return 0, 0, false
-	}
-	line = strings.TrimLeft(line, " \t")
-	if line == "" || (line[0] != '`' && line[0] != '~') {
-		return 0, 0, false
-	}
-	marker := line[0]
-	length := 0
-	for length < len(line) && line[length] == marker {
-		length++
-	}
-	return marker, length, length >= 3
-}
-
-func isClosingMarkdownFence(line string, marker byte, minimumLength int) bool {
-	_, line, _ = splitBlockquoteContainer(line)
-	line = strings.TrimLeft(line, " \t")
-	if line == "" || line[0] != marker {
-		return false
-	}
-	length := 0
-	for length < len(line) && line[length] == marker {
-		length++
-	}
-	return length >= minimumLength && strings.TrimSpace(line[length:]) == ""
-}
-
-func isDisplayMathFenceLine(line string) bool {
-	return strings.TrimSpace(line) == "$$$"
-}
-
-func displayMathFenceAt(lines []string, index int) (string, int, bool) {
+func displayMathLineAt(lines []string, index int) (prefix, expression string, depth int) {
 	line := lineWithoutEnding(lines[index])
 	quotePrefix, content, quoteDepth := splitBlockquoteContainer(line)
-	if !isDisplayMathFenceLine(content) {
-		return "", 0, false
-	}
 	indent := markdownIndentColumns(content)
-	if indent <= 3 {
-		return quotePrefix + leadingSpaces(content), quoteDepth, true
+	if indent <= 3 || isListContainerIndent(lines, index, indent, quoteDepth) {
+		return quotePrefix + leadingSpaces(content), strings.TrimSpace(content), quoteDepth
 	}
-	if isListContainerIndent(lines, index, indent, quoteDepth) {
-		return quotePrefix + leadingSpaces(content), quoteDepth, true
-	}
-	return "", 0, false
+	return "", "", 0
 }
 
 func isListContainerIndent(lines []string, index, indent, quoteDepth int) bool {
@@ -937,23 +908,34 @@ func slideClasses(s string) []string {
 }
 
 func processKaTeX(s string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
 	type ph struct{ key, val string }
 	var saved []ph
-	protect := func(re *regexp.Regexp, in string) string {
-		return re.ReplaceAllStringFunc(in, func(m string) string {
-			k := fmt.Sprintf("\x00K%d\x00", len(saved))
-			saved = append(saved, ph{k, m})
-			return k
-		})
+	protect := func(value string) string {
+		key := fmt.Sprintf("\x00K%d\x00", len(saved))
+		saved = append(saved, ph{key, value})
+		return key
 	}
-	s = protect(katexProtectedCommentRe, s)
-	s = protect(katexProtectedPreRe, s)
-	s = protect(katexProtectedCodeRe, s)
+	s = katexProtectedHTMLRe.ReplaceAllStringFunc(s, protect)
 	s = katexDisplayRe.ReplaceAllStringFunc(s, func(m string) string {
-		expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(m, "$$$"), "$$$"))
-		expr = html.UnescapeString(expr)
-		return `<div class="katex-display" data-katex="` + html.EscapeString(expr) + `">` + html.EscapeString(expr) + `</div>`
+		expr := html.EscapeString(strings.TrimSpace(html.UnescapeString(m[3 : len(m)-3])))
+		return protect(`<div class="katex-display" data-katex="` + expr + `">` + expr + `</div>`)
 	})
+	var display strings.Builder
+	end := 0
+	for _, match := range standardDisplayMathMatches(s) {
+		display.WriteString(s[end:match[0]])
+		expr := strings.TrimSpace(html.UnescapeString(s[match[0]+2 : match[1]-2]))
+		escaped := html.EscapeString(expr)
+		display.WriteString(protect(`<span class="katex-display" data-katex="` + escaped + `">` + escaped + `</span>`))
+		end = match[1]
+	}
+	if end != 0 {
+		display.WriteString(s[end:])
+		s = display.String()
+	}
 	s = katexInlineRe.ReplaceAllStringFunc(s, func(m string) string {
 		expr := strings.TrimSuffix(strings.TrimPrefix(m, "$"), "$")
 		expr = html.UnescapeString(expr)

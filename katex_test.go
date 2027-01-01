@@ -18,6 +18,7 @@ func TestKaTeXRuntimeEmbeddedOnlyForMath(t *testing.T) {
 		`data-katex-version="0.18.1"`,
 		`data:font/woff2;base64,`,
 		`katex.render(expression,element`,
+		`{displayMode:displayMode,throwOnError:false,output:"htmlAndMathml",strict:"warn",trust:false}`,
 	} {
 		assertContains(t, withMath, want)
 	}
@@ -32,6 +33,24 @@ func TestKaTeXRuntimeEmbeddedOnlyForMath(t *testing.T) {
 	if strings.Contains(withoutMath, "karte-katex-") {
 		t.Fatal("KaTeX runtime should be omitted when the document has no math")
 	}
+}
+
+func TestStandardDisplayMathEscapesSource(t *testing.T) {
+	expression := `\text{a < b & "quoted" 'text'} \htmlClass{example}{value}`
+	rendered, _, err := RenderString(t.TempDir(), "$$"+expression+"$$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	escaped := `\text{a &lt; b &amp; &#34;quoted&#34; &#39;text&#39;} \htmlClass{example}{value}`
+	assertContains(t, rendered, `<div class="katex-display" data-katex="`+escaped+`">`+escaped+`</div>`)
+}
+
+func TestStandardDisplayMathNextToUnpairedTripleDelimiter(t *testing.T) {
+	rendered, _, err := RenderString(t.TempDir(), "Legacy $$$ stays literal and $$x^2$$ renders.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, rendered, `Legacy $$$ stays literal and <span class="katex-display" data-katex="x^2">x^2</span> renders.`)
 }
 
 func TestKaTeXRuntimeInjectedIntoLayoutWithoutPlaceholder(t *testing.T) {

@@ -16,7 +16,35 @@ var katexAssets embed.FS
 var katexFontSourceRe = regexp.MustCompile(`url\(fonts/([A-Za-z0-9_-]+\.woff2)\) format\("woff2"\),url\(fonts/[A-Za-z0-9_-]+\.woff\) format\("woff"\),url\(fonts/[A-Za-z0-9_-]+\.ttf\) format\("truetype"\)`)
 var embeddedKaTeXRuntime = mustBuildKaTeXRuntime()
 
-const katexBootstrap = `(function(){function renderMath(){document.querySelectorAll("[data-katex]:not([data-katex-rendered])").forEach(function(element){var expression=element.getAttribute("data-katex")||"";var displayMode=element.classList.contains("katex-display");element.classList.remove("katex");element.classList.remove("katex-display");katex.render(expression,element,{displayMode:displayMode,throwOnError:false,output:"htmlAndMathml",strict:"warn"});element.setAttribute("data-katex-rendered","true")})}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",renderMath,{once:true})}else{renderMath()}})();`
+const katexBootstrap = `(function(){function renderMath(){document.querySelectorAll("[data-katex]:not([data-katex-rendered])").forEach(function(element){var expression=element.getAttribute("data-katex")||"";var displayMode=element.classList.contains("katex-display");element.classList.remove("katex");element.classList.remove("katex-display");katex.render(expression,element,{displayMode:displayMode,throwOnError:false,output:"htmlAndMathml",strict:"warn",trust:false});element.setAttribute("data-katex-rendered","true")})}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",renderMath,{once:true})}else{renderMath()}})();`
+
+var standardDisplayMathRe = regexp.MustCompile(`^\$\$(?:[^$\\\r\n\x00]|\\[^\r\n\x00])+\$\$`)
+
+func standardDisplayMathMatches(source string) [][]int {
+	var matches [][]int
+	for offset := 0; offset < len(source); {
+		relative := strings.Index(source[offset:], "$$")
+		if relative < 0 {
+			break
+		}
+		start := offset + relative
+		offset = start + 2
+		for offset < len(source) && source[offset] == '$' {
+			offset++
+		}
+		if offset-start != 2 {
+			continue
+		}
+		if match := standardDisplayMathRe.FindStringIndex(source[start:]); match != nil {
+			end := start + match[1]
+			if end == len(source) || source[end] != '$' {
+				matches = append(matches, []int{start, end})
+				offset = end
+			}
+		}
+	}
+	return matches
+}
 
 func mustBuildKaTeXRuntime() string {
 	cssBytes, err := katexAssets.ReadFile("assets/katex/katex.min.css")
@@ -59,15 +87,4 @@ func katexRuntimeFor(content string) string {
 		return ""
 	}
 	return embeddedKaTeXRuntime
-}
-
-func injectKaTeXRuntime(document, runtime string) string {
-	if runtime == "" {
-		return document
-	}
-	lower := strings.ToLower(document)
-	if at := strings.Index(lower, "</head>"); at >= 0 {
-		return document[:at] + runtime + document[at:]
-	}
-	return runtime + document
 }

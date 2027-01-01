@@ -102,6 +102,9 @@ func (r *Renderer) expandCharts(root, baseDir, source string, collector *metadat
 		if err != nil {
 			return "", fmt.Errorf("chart %s: %w", spec.Path, err)
 		}
+		if collector != nil {
+			collector.chartExpanded = true
+		}
 		out.WriteString(svg)
 		if ending == "" {
 			ending = "\n"

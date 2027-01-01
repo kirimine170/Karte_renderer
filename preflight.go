@@ -254,6 +254,7 @@ func checkHTMLRawTeX(htmlFile string) PreflightCheck {
 		`(?is)<pre\b[^>]*>.*?</pre>`, `(?is)<code\b[^>]*>.*?</code>`,
 		`(?is)<div\b[^>]*data-katex="[^"]*"[^>]*>.*?</div>`,
 		`(?is)<span\b[^>]*data-katex="[^"]*"[^>]*>.*?</span>`,
+		`(?is)<div\b[^>]*data-mermaid="[^"]*"[^>]*>.*?</div>`,
 	} {
 		visible = regexp.MustCompile(pattern).ReplaceAllString(visible, "")
 	}
